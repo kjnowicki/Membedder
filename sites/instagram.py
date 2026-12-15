@@ -8,6 +8,7 @@ import asyncio
 from urllib.parse import urlparse, parse_qs
 
 import aiohttp
+from curl_cffi.requests import AsyncSession as CurlAsyncSession
 import yt_dlp
 from sites.cookies import get_cookie_opts, load_cookies_dict, ytdl_extract_info
 
@@ -21,7 +22,6 @@ _USER_AGENT = (
     'Chrome/120.0.0.0 Safari/537.36'
 )
 _IG_API_HEADERS = {
-    'User-Agent': _USER_AGENT,
     'X-IG-App-ID': '936619743392459',
     'X-ASBD-ID': '198387',
     'X-IG-WWW-Claim': '0',
@@ -75,15 +75,14 @@ def shortcode_to_pk(shortcode):
 
 async def _resolve_share_url(url, cookies):
     """Follows redirects for /share/... Instagram URLs to uncover the canonical /p/ or /reel/ URL."""
-    timeout = aiohttp.ClientTimeout(total=15)
     try:
-        async with aiohttp.ClientSession(
+        async with CurlAsyncSession(
+            impersonate="chrome",
             cookies=cookies or None,
-            headers={'User-Agent': _USER_AGENT},
-            timeout=timeout,
+            timeout=15,
         ) as session:
-            async with session.get(url, allow_redirects=True) as resp:
-                return str(resp.url)
+            resp = await session.get(url, allow_redirects=True)
+            return str(resp.url)
     except Exception as e:
         print(f"[INSTAGRAM] Failed to resolve share URL {url}: {e}")
         return url
@@ -225,50 +224,60 @@ def _parse_graphql_media(media, shortcode):
 
 async def _fetch_post_metadata(shortcode, pk, cookies):
     """
-    Fetches Instagram post metadata (supporting photo posts, carousels, and mixed posts).
-    Tier 1: Authenticated i.instagram.com/api/v1/media/{pk}/info/ (when sessionid cookie is available).
-    Tier 2: Public GraphQL xdt_shortcode_media fallback.
+    Fetches Instagram post metadata (supporting photo posts, carousels, and videos/reels).
+    Tier 1: Authenticated www.instagram.com/api/v1/media/{pk}/info/ via curl_cffi Chrome TLS impersonation.
+    Tier 2: Public GraphQL xdt_shortcode_media fallback via curl_cffi.
     """
-    timeout = aiohttp.ClientTimeout(total=20)
-
-    # Tier 1: Authenticated media/info endpoint
+    # Tier 1: Authenticated media/info endpoint on www.instagram.com
     if cookies and cookies.get('sessionid'):
         try:
-            async with aiohttp.ClientSession(
+            api_headers = {
+                **_IG_API_HEADERS,
+                'X-CSRFToken': cookies.get('csrftoken', ''),
+                'X-Requested-With': 'XMLHttpRequest',
+                'Referer': f'https://www.instagram.com/p/{shortcode}/',
+            }
+            async with CurlAsyncSession(
+                impersonate="chrome",
                 cookies=cookies,
-                headers=_IG_API_HEADERS,
-                timeout=timeout,
+                headers=api_headers,
+                timeout=20,
             ) as session:
-                api_url = f'https://i.instagram.com/api/v1/media/{pk}/info/'
-                async with session.get(api_url) as resp:
-                    if resp.status == 200 and 'json' in (resp.headers.get('Content-Type') or ''):
-                        data = await resp.json()
-                        items_list = data.get('items') or []
-                        if items_list:
-                            return _parse_api_item(items_list[0], shortcode)
-                    else:
-                        print(f"[INSTAGRAM] media/info returned status {resp.status}")
+                api_url = f'https://www.instagram.com/api/v1/media/{pk}/info/'
+                resp = await session.get(api_url)
+                content_type = resp.headers.get('Content-Type') or ''
+                if resp.status_code == 200 and 'json' in content_type:
+                    data = resp.json()
+                    items_list = data.get('items') or []
+                    if items_list:
+                        return _parse_api_item(items_list[0], shortcode)
+                    msg = data.get('message') or data.get('status') or 'empty items'
+                    print(f"[INSTAGRAM] media/info returned no items ({msg})")
+                elif resp.status_code in (401, 403, 429):
+                    print(
+                        f"[INSTAGRAM WARNING] media/info returned status {resp.status_code}. "
+                        "Your cookies might be expired or rate-limited."
+                    )
+                else:
+                    print(f"[INSTAGRAM] media/info returned status {resp.status_code}")
         except Exception as e:
             print(f"[INSTAGRAM] media/info request failed: {e}")
 
     # Tier 2: GraphQL fallback (works on some public posts without sessionid)
     try:
-        async with aiohttp.ClientSession(
+        async with CurlAsyncSession(
+            impersonate="chrome",
             headers=_IG_API_HEADERS,
-            timeout=timeout,
+            timeout=20,
         ) as session:
             ruling_url = (
-                f'https://i.instagram.com/api/v1/web/get_ruling_for_content/'
+                f'https://www.instagram.com/api/v1/web/get_ruling_for_content/'
                 f'?content_type=MEDIA&target_id={pk}'
             )
             csrf = ''
             try:
-                async with session.get(ruling_url):
-                    pass
-                for c in session.cookie_jar:
-                    if c.key == 'csrftoken':
-                        csrf = c.value
-                        break
+                await session.get(ruling_url)
+                csrf = session.cookies.get('csrftoken') or ''
             except Exception:
                 pass
 
@@ -289,16 +298,17 @@ async def _fetch_post_metadata(shortcode, pk, cookies):
                 'doc_id': '8845758582119845',
                 'variables': json.dumps(variables, separators=(',', ':')),
             }
-            async with session.get(
+            gresp = await session.get(
                 'https://www.instagram.com/graphql/query/',
                 headers=gql_headers,
                 params=params,
-            ) as gresp:
-                if gresp.status == 200 and 'json' in (gresp.headers.get('Content-Type') or ''):
-                    gdata = await gresp.json()
-                    media = (gdata.get('data') or {}).get('xdt_shortcode_media')
-                    if isinstance(media, dict) and media:
-                        return _parse_graphql_media(media, shortcode)
+            )
+            gct = gresp.headers.get('Content-Type') or ''
+            if gresp.status_code == 200 and 'json' in gct:
+                gdata = gresp.json()
+                media = (gdata.get('data') or {}).get('xdt_shortcode_media')
+                if isinstance(media, dict) and media:
+                    return _parse_graphql_media(media, shortcode)
     except Exception as e:
         print(f"[INSTAGRAM] GraphQL fallback failed: {e}")
 
@@ -565,12 +575,14 @@ async def handle_instagram(url, temp_dir):
             else:
                 shutil.rmtree(carousel_dir, ignore_errors=True)
 
-        # Case 2: Single photo post
-        elif len(items) == 1 and not items[0]['is_video']:
-            timeout = aiohttp.ClientTimeout(total=30)
+        # Case 2: Single photo or video/reel post
+        elif len(items) == 1:
+            item = items[0]
+            is_video = bool(item['is_video'])
+            timeout = aiohttp.ClientTimeout(total=60 if is_video else 30)
             base = os.path.join(temp_dir, f"{post['shortcode']}_{uuid.uuid4().hex[:6]}")
             async with aiohttp.ClientSession(timeout=timeout) as session:
-                filepath = await _download_media_item(session, items[0]['url'], base, is_video=False)
+                filepath = await _download_media_item(session, item['url'], base, is_video=is_video)
             if filepath:
                 return {
                     'title': post['caption'],
@@ -579,32 +591,9 @@ async def handle_instagram(url, temp_dir):
                     'uploader': post['uploader'],
                     'uploader_id': post['uploader_id'],
                     'webpage_url': post['webpage_url'],
-                    'thumbnail': items[0].get('thumbnail'),
-                    'height': items[0].get('height'),
+                    'thumbnail': item.get('thumbnail'),
+                    'height': item.get('height'),
                 }
 
-    # Case 3: Single video / Reel or API fallback -> use yt-dlp
-    ytdl_res = await _handle_via_ytdl(resolved_url, temp_dir, requested_index=requested_index)
-    if ytdl_res and ytdl_res.get('files'):
-        return ytdl_res
-
-    # Final fallback: if yt-dlp failed on a single video but API gave us a direct video URL
-    if post and len(post.get('items') or []) == 1 and post['items'][0]['is_video']:
-        item = post['items'][0]
-        timeout = aiohttp.ClientTimeout(total=60)
-        base = os.path.join(temp_dir, f"{post['shortcode']}_{uuid.uuid4().hex[:6]}")
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            filepath = await _download_media_item(session, item['url'], base, is_video=True)
-        if filepath:
-            return {
-                'title': post['caption'],
-                'description': post['caption'],
-                'files': [filepath],
-                'uploader': post['uploader'],
-                'uploader_id': post['uploader_id'],
-                'webpage_url': post['webpage_url'],
-                'thumbnail': item.get('thumbnail'),
-                'height': item.get('height'),
-            }
-
-    return ytdl_res
+    # Case 3: API or direct download fallback -> use yt-dlp
+    return await _handle_via_ytdl(resolved_url, temp_dir, requested_index=requested_index)
