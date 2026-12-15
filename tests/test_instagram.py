@@ -1,10 +1,15 @@
+import os
+import tempfile
 import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
 from sites.instagram import (
     parse_img_index,
     extract_shortcode,
     shortcode_to_pk,
     _parse_api_item,
     _parse_graphql_media,
+    _fetch_post_metadata,
+    handle_instagram,
 )
 
 
@@ -111,6 +116,80 @@ class TestInstagramParsing(unittest.TestCase):
         self.assertFalse(parsed['items'][0]['is_video'])
         self.assertTrue(parsed['items'][1]['is_video'])
         self.assertEqual(parsed['items'][1]['url'], 'https://cdn/2.mp4')
+
+
+class TestInstagramFetching(unittest.IsolatedAsyncioTestCase):
+    async def test_fetch_post_metadata_uses_www_and_chrome_impersonation(self):
+        fake_resp = MagicMock()
+        fake_resp.status_code = 200
+        fake_resp.headers = {'Content-Type': 'application/json; charset=utf-8'}
+        fake_resp.json.return_value = {
+            'items': [{
+                'code': 'Dg72y_otJKF',
+                'media_type': 1,
+                'user': {'username': 'lapbylap', 'full_name': 'Lap By Lap'},
+                'caption': {'text': 'Test caption'},
+                'image_versions2': {
+                    'candidates': [{'url': 'https://cdn/photo.jpg', 'width': 1080, 'height': 1344}]
+                },
+            }]
+        }
+
+        fake_session = AsyncMock()
+        fake_session.get.return_value = fake_resp
+        fake_session.__aenter__.return_value = fake_session
+        fake_session.__aexit__.return_value = None
+
+        with patch('sites.instagram.CurlAsyncSession', return_value=fake_session) as mock_cls:
+            post = await _fetch_post_metadata(
+                'Dg72y_otJKF',
+                4052073288563987077,
+                {'sessionid': 'sess', 'csrftoken': 'tok123'},
+            )
+
+        self.assertIsNotNone(post)
+        self.assertEqual(post['uploader_id'], 'lapbylap')
+        self.assertEqual(len(post['items']), 1)
+        self.assertEqual(post['items'][0]['url'], 'https://cdn/photo.jpg')
+
+        _, kwargs = mock_cls.call_args
+        self.assertEqual(kwargs.get('impersonate'), 'chrome')
+        self.assertEqual(kwargs.get('headers', {}).get('X-CSRFToken'), 'tok123')
+        self.assertEqual(kwargs.get('headers', {}).get('X-Requested-With'), 'XMLHttpRequest')
+        fake_session.get.assert_awaited_once_with(
+            'https://www.instagram.com/api/v1/media/4052073288563987077/info/'
+        )
+
+    async def test_handle_instagram_downloads_single_video_directly(self):
+        mock_post = {
+            'shortcode': 'Chunk8-jurw',
+            'media_type': 2,
+            'caption': 'Reel caption',
+            'uploader': 'Instagram',
+            'uploader_id': 'instagram',
+            'webpage_url': 'https://www.instagram.com/p/Chunk8-jurw/',
+            'items': [{
+                'is_video': True,
+                'url': 'https://cdn/reel.mp4',
+                'thumbnail': 'https://cdn/thumb.jpg',
+                'height': 854,
+            }],
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_path = os.path.join(tmp, 'Chunk8-jurw_abc123.mp4')
+            with (
+                patch('sites.instagram.load_cookies_dict', return_value={'sessionid': 'sess'}),
+                patch('sites.instagram._fetch_post_metadata', new=AsyncMock(return_value=mock_post)),
+                patch('sites.instagram._download_media_item', new=AsyncMock(return_value=fake_path)) as mock_dl,
+                patch('sites.instagram._handle_via_ytdl', new=AsyncMock()) as mock_ytdl,
+            ):
+                res = await handle_instagram('https://www.instagram.com/reel/Chunk8-jurw/', tmp)
+
+        self.assertEqual(res['files'], [fake_path])
+        self.assertEqual(res['uploader_id'], 'instagram')
+        mock_dl.assert_awaited_once()
+        mock_ytdl.assert_not_awaited()
 
 
 if __name__ == '__main__':
