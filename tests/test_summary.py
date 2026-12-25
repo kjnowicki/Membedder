@@ -7,6 +7,7 @@ import discord
 
 from summary import (
     _download_image_bytes,
+    _is_discord_cdn_url,
     build_summary_embeds,
     collect_yearly_summary,
     format_summary_text,
@@ -197,6 +198,13 @@ class TestSummaryHelpers(unittest.TestCase):
         self.assertEqual(args.year, 2025)
         self.assertEqual(args.top, 5)
         self.assertTrue(args.post)
+
+    def test_is_discord_cdn_url(self):
+        self.assertTrue(_is_discord_cdn_url("https://cdn.discordapp.com/attachments/1/2/a.jpg"))
+        self.assertTrue(_is_discord_cdn_url("https://media.discordapp.net/attachments/1/2/a.png"))
+        self.assertFalse(_is_discord_cdn_url("https://evil-discordapp.com/a.jpg"))
+        self.assertFalse(_is_discord_cdn_url("https://cdn.discordapp.com.evil.com/a.jpg"))
+        self.assertFalse(_is_discord_cdn_url("ftp://cdn.discordapp.com/a.jpg"))
 
 
 class TestCollectYearlySummary(unittest.IsolatedAsyncioTestCase):

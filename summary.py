@@ -975,9 +975,20 @@ def _rank_color(index: int) -> int:
     return OVERVIEW_COLOR
 
 
+_DISCORD_CDN_HOSTS = frozenset({
+    "cdn.discordapp.com",
+    "media.discordapp.net",
+    "images-ext-1.discordapp.net",
+    "images-ext-2.discordapp.net",
+})
+
+
 def _is_discord_cdn_url(url: str) -> bool:
-    host = (urlparse(url).hostname or "").lower()
-    return host.endswith("discordapp.com") or host.endswith("discordapp.net")
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in _DISCORD_CDN_HOSTS
 
 
 async def _download_image_bytes(url: str, session: aiohttp.ClientSession) -> Optional[tuple[bytes, str]]:
