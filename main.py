@@ -27,6 +27,11 @@ from config import (
     format_tracking_duration,
 )
 from tracker import EmbedTracker
+from summary import (
+    collect_yearly_summary,
+    parse_summary_args,
+    prepare_summary_payload,
+)
 
 load_dotenv(override=False)
 
@@ -637,6 +642,176 @@ async def tracking_cmd_error(ctx, error):
         )
     else:
         print(f"[TRACKING CMD] Error: {error}")
+
+
+_summary_locks = {}
+
+
+@bot.command(name="summary")
+@registered_admin_only()
+async def summary_cmd(ctx, *args: str):
+    """
+    Summarizes a calendar year of shared media reactions (Top 3s) for this channel,
+    a mentioned channel, or all readable channels in the server (registered admins only).
+    """
+    if len(args) == 1 and args[0].lower() in ("help", "-h", "--help"):
+        await ctx.reply(
+            "**Media Summary Usage** (registered admins only):\n"
+            "• `!summary` — current year, current channel\n"
+            "• `!summary 2025` — specific year, current channel\n"
+            "• `!summary all` or `!summary 2025 all` — all readable text channels in this server\n"
+            "• `!summary #channel` or `!summary 2025 #channel` — a specific channel in this server",
+            mention_author=False,
+        )
+        return
+
+    try:
+        year, scan_all, explicit_channel_id = parse_summary_args(list(args))
+    except ValueError as e:
+        await ctx.reply(
+            f"{e}\nExamples: `!summary`, `!summary 2025`, `!summary all`, `!summary 2025 #memes`.",
+            mention_author=False,
+        )
+        return
+
+    channels = []
+    if scan_all:
+        if ctx.guild is None:
+            await ctx.reply(
+                "`!summary all` can only be used inside a server.",
+                mention_author=False,
+            )
+            return
+        me = ctx.guild.me
+        for ch in ctx.guild.text_channels:
+            if me is not None:
+                perms = ch.permissions_for(me)
+                if not (perms.view_channel and perms.read_message_history):
+                    continue
+            channels.append(ch)
+        if not channels:
+            await ctx.reply(
+                "I don't have permission to read message history in any text channels in this server.",
+                mention_author=False,
+            )
+            return
+        scope_label = f"All readable channels in {ctx.guild.name} ({len(channels)} channels)"
+    elif explicit_channel_id is not None:
+        target = None
+        if ctx.guild is not None:
+            target = ctx.guild.get_channel_or_thread(explicit_channel_id)
+        if target is None:
+            fetched = await resolve_channel(explicit_channel_id)
+            fetched_guild = getattr(fetched, "guild", None) if fetched is not None else None
+            if fetched is not None and (
+                ctx.guild is None
+                or (fetched_guild is not None and fetched_guild.id == ctx.guild.id)
+            ):
+                target = fetched
+        if target is None or not hasattr(target, "history"):
+            await ctx.reply(
+                "Could not find that text channel in this server.",
+                mention_author=False,
+            )
+            return
+        if ctx.guild is not None and ctx.guild.me is not None:
+            perms = target.permissions_for(ctx.guild.me)
+            if not (perms.view_channel and perms.read_message_history):
+                await ctx.reply(
+                    f"I don't have permission to read message history in <#{target.id}>.",
+                    mention_author=False,
+                )
+                return
+        channels = [target]
+        scope_label = f"#{getattr(target, 'name', target.id)}"
+    else:
+        if ctx.guild is not None and ctx.guild.me is not None:
+            perms = ctx.channel.permissions_for(ctx.guild.me)
+            if not perms.read_message_history:
+                await ctx.reply(
+                    "I don't have permission to read message history in this channel.",
+                    mention_author=False,
+                )
+                return
+        channels = [ctx.channel]
+        scope_label = f"#{getattr(ctx.channel, 'name', ctx.channel.id)}"
+
+    lock_key = ctx.guild.id if ctx.guild is not None else ctx.channel.id
+    lock = _summary_locks.setdefault(lock_key, asyncio.Lock())
+    if lock.locked():
+        await ctx.reply(
+            "A media summary scan is already running for this server. Please wait for it to finish.",
+            mention_author=False,
+        )
+        return
+
+    async with lock:
+        status_msg = await ctx.reply(
+            f"⏳ Starting **{year}** media summary for **{scope_label}**…",
+            mention_author=False,
+        )
+
+        async def update_progress(text: str):
+            try:
+                await status_msg.edit(content=f"⏳ **{year} Media Summary** — {text}")
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                pass
+
+        try:
+            result = await collect_yearly_summary(
+                channels=channels,
+                year=year,
+                bot_user_id=bot.user.id if bot.user else None,
+                scope_label=scope_label,
+                top_n=3,
+                tracker=tracker,
+                progress_callback=update_progress,
+            )
+            await update_progress("Preparing media thumbnails…")
+            embeds, thumb_files = await prepare_summary_payload(result)
+            try:
+                try:
+                    await status_msg.edit(
+                        content=None,
+                        embeds=embeds,
+                        attachments=thumb_files,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    for f in thumb_files:
+                        try:
+                            f.reset()
+                        except Exception:
+                            pass
+                    await ctx.reply(
+                        embeds=embeds,
+                        files=thumb_files,
+                        mention_author=False,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+            finally:
+                for f in thumb_files:
+                    try:
+                        f.close()
+                    except Exception:
+                        pass
+        except Exception as e:
+            print(f"[SUMMARY CMD] Error: {e}")
+            try:
+                await status_msg.edit(content=f"❌ Failed to generate media summary: `{e}`")
+            except Exception:
+                pass
+
+
+@summary_cmd.error
+async def summary_cmd_error(ctx, error):
+    if isinstance(error, commands.CheckFailure):
+        await ctx.reply(
+            "Only registered bot admins (configured via `ADMIN_USER_IDS` in `.env`) can use this command.",
+            mention_author=False,
+        )
+    else:
+        print(f"[SUMMARY CMD] Error: {error}")
 
 
 TOKEN = str(os.environ.get('DISCORD_BOT_TOKEN'))
