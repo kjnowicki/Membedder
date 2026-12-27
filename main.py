@@ -28,7 +28,9 @@ from config import (
 )
 from tracker import EmbedTracker
 from summary import (
+    build_status_view,
     collect_yearly_summary,
+    discover_channel_threads,
     parse_summary_args,
     prepare_summary_payload,
 )
@@ -657,24 +659,26 @@ async def summary_cmd(ctx, *args: str):
     if len(args) == 1 and args[0].lower() in ("help", "-h", "--help"):
         await ctx.reply(
             "**Media Summary Usage** (registered admins only):\n"
-            "• `!summary` — current year, current channel\n"
+            "• `!summary` — current year, current channel (threads count toward Top 3 Threads & user stats)\n"
+            "• `!summary -r` — also include thread posts in Top 3 Most Reacted Media\n"
             "• `!summary 2025` — specific year, current channel\n"
-            "• `!summary all` or `!summary 2025 all` — all readable text channels in this server\n"
-            "• `!summary #channel` or `!summary 2025 #channel` — a specific channel in this server",
+            "• `!summary all` or `!summary 2025 all -r` — all readable channels & threads in this server\n"
+            "• `!summary #channel` or `!summary 2025 #channel -r` — a specific channel, thread, or forum",
             mention_author=False,
         )
         return
 
     try:
-        year, scan_all, explicit_channel_id = parse_summary_args(list(args))
+        year, scan_all, explicit_channel_id, include_thread_posts = parse_summary_args(list(args))
     except ValueError as e:
         await ctx.reply(
-            f"{e}\nExamples: `!summary`, `!summary 2025`, `!summary all`, `!summary 2025 #memes`.",
+            f"{e}\nExamples: `!summary`, `!summary -r`, `!summary 2025`, `!summary all`, `!summary 2025 #memes -r`.",
             mention_author=False,
         )
         return
 
     channels = []
+    thread_parents = []
     if scan_all:
         if ctx.guild is None:
             await ctx.reply(
@@ -689,9 +693,16 @@ async def summary_cmd(ctx, *args: str):
                 if not (perms.view_channel and perms.read_message_history):
                     continue
             channels.append(ch)
-        if not channels:
+            thread_parents.append(ch)
+        for forum in getattr(ctx.guild, "forums", None) or ():
+            if me is not None:
+                perms = forum.permissions_for(me)
+                if not (perms.view_channel and perms.read_message_history):
+                    continue
+            thread_parents.append(forum)
+        if not channels and not thread_parents:
             await ctx.reply(
-                "I don't have permission to read message history in any text channels in this server.",
+                "I don't have permission to read message history in any channels in this server.",
                 mention_author=False,
             )
             return
@@ -708,9 +719,11 @@ async def summary_cmd(ctx, *args: str):
                 or (fetched_guild is not None and fetched_guild.id == ctx.guild.id)
             ):
                 target = fetched
-        if target is None or not hasattr(target, "history"):
+        can_read_history = target is not None and hasattr(target, "history")
+        can_read_threads = target is not None and hasattr(target, "archived_threads")
+        if target is None or (not can_read_history and not can_read_threads):
             await ctx.reply(
-                "Could not find that text channel in this server.",
+                "Could not find that text channel, thread, or forum in this server.",
                 mention_author=False,
             )
             return
@@ -722,7 +735,10 @@ async def summary_cmd(ctx, *args: str):
                     mention_author=False,
                 )
                 return
-        channels = [target]
+        if can_read_history:
+            channels = [target]
+        if can_read_threads:
+            thread_parents = [target]
         scope_label = f"#{getattr(target, 'name', target.id)}"
     else:
         if ctx.guild is not None and ctx.guild.me is not None:
@@ -734,6 +750,8 @@ async def summary_cmd(ctx, *args: str):
                 )
                 return
         channels = [ctx.channel]
+        if hasattr(ctx.channel, "archived_threads"):
+            thread_parents = [ctx.channel]
         scope_label = f"#{getattr(ctx.channel, 'name', ctx.channel.id)}"
 
     lock_key = ctx.guild.id if ctx.guild is not None else ctx.channel.id
@@ -747,19 +765,34 @@ async def summary_cmd(ctx, *args: str):
 
     async with lock:
         status_msg = await ctx.reply(
-            f"⏳ Starting **{year}** media summary for **{scope_label}**…",
+            view=build_status_view(f"⏳ Starting **{year}** media summary for **{scope_label}**…"),
             mention_author=False,
+            allowed_mentions=discord.AllowedMentions.none(),
         )
 
         async def update_progress(text: str):
             try:
-                await status_msg.edit(content=f"⏳ **{year} Media Summary** — {text}")
+                await status_msg.edit(
+                    view=build_status_view(f"⏳ **{year} Media Summary** — {text}"),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
             except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                 pass
 
         try:
+            discovered_threads = []
+            if thread_parents:
+                await update_progress("Discovering threads…")
+                discovered_threads = await discover_channel_threads(
+                    thread_parents,
+                    year=year,
+                    guild=ctx.guild,
+                )
+
             result = await collect_yearly_summary(
                 channels=channels,
+                threads=discovered_threads,
+                include_thread_posts=include_thread_posts,
                 year=year,
                 bot_user_id=bot.user.id if bot.user else None,
                 scope_label=scope_label,
@@ -768,37 +801,47 @@ async def summary_cmd(ctx, *args: str):
                 progress_callback=update_progress,
             )
             await update_progress("Preparing media thumbnails…")
-            embeds, thumb_files = await prepare_summary_payload(result)
+            payloads = await prepare_summary_payload(result)
             try:
+                first_view, first_files = payloads[0]
                 try:
                     await status_msg.edit(
-                        content=None,
-                        embeds=embeds,
-                        attachments=thumb_files,
+                        view=first_view,
+                        attachments=first_files,
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
                 except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                    for f in thumb_files:
+                    for f in first_files:
                         try:
                             f.reset()
                         except Exception:
                             pass
                     await ctx.reply(
-                        embeds=embeds,
-                        files=thumb_files,
+                        view=first_view,
+                        files=first_files,
                         mention_author=False,
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
+                for extra_view, extra_files in payloads[1:]:
+                    await ctx.channel.send(
+                        view=extra_view,
+                        files=extra_files,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
             finally:
-                for f in thumb_files:
-                    try:
-                        f.close()
-                    except Exception:
-                        pass
+                for _, chunk_files in payloads:
+                    for f in chunk_files:
+                        try:
+                            f.close()
+                        except Exception:
+                            pass
         except Exception as e:
             print(f"[SUMMARY CMD] Error: {e}")
             try:
-                await status_msg.edit(content=f"❌ Failed to generate media summary: `{e}`")
+                await status_msg.edit(
+                    view=build_status_view(f"❌ Failed to generate media summary: `{e}`"),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
             except Exception:
                 pass
 
