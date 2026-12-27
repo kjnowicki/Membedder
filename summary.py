@@ -44,6 +44,7 @@ DIRECT_MEDIA_URL_RE = re.compile(
 
 CHANNEL_MENTION_RE = re.compile(r"^<#(\d+)>$")
 SUMMARY_TITLE_RE = re.compile(r"^📊\s+\d{4}\s+Media Recap$")
+SUMMARY_TEXT_TITLE_RE = re.compile(r"(?:^|\n)(?:#+\s+)?📊\s+\d{4}\s+Media Recap(?:\s|·|$)")
 
 # Discord epoch (2015-01-01T00:00:00Z): any valid snowflake is > 0 and decodable via snowflake_time
 MIN_DISCORD_YEAR = 2015
@@ -53,12 +54,16 @@ MIN_SNOWFLAKE_ID = 10**15
 MEDALS = ("🥇", "🥈", "🥉")
 RANK_COLORS = (0xF1C40F, 0xBDC3C7, 0xCD7F32)
 OVERVIEW_COLOR = 0x5865F2
+IMAGES_COLOR = 0xF1C40F
+SPAMMERS_COLOR = 0xE67E22
 
 SUMMARY_FOOTER_TEXT = (
     "Original message + Membedder reply reactions merged & deduplicated • Bot reactions excluded"
 )
 
 _MAX_THUMB_DOWNLOAD_BYTES = 8 * 1024 * 1024
+_MAX_V2_COMPONENTS = 40
+_MAX_V2_TEXT_CHARS = 4000
 
 
 @dataclass(frozen=True)
@@ -170,6 +175,28 @@ class ChannelSummary:
 
 
 @dataclass
+class ThreadSummary:
+    thread_id: int
+    thread_name: str
+    parent_channel_id: Optional[int]
+    parent_channel_name: Optional[str]
+    media_posts: int
+    reactions: int
+    activity_score: int
+
+    def to_dict(self) -> dict:
+        return {
+            "thread_id": self.thread_id,
+            "thread_name": self.thread_name,
+            "parent_channel_id": self.parent_channel_id,
+            "parent_channel_name": self.parent_channel_name,
+            "media_posts": self.media_posts,
+            "reactions": self.reactions,
+            "activity_score": self.activity_score,
+        }
+
+
+@dataclass
 class YearlySummary:
     year: int
     scope_label: str
@@ -184,12 +211,17 @@ class YearlySummary:
     top_emojis: list[EmojiSummary]
     top_users: list[UserSummary]
     top_channels: list[ChannelSummary] = field(default_factory=list)
+    threads_scanned: int = 0
+    include_thread_posts: bool = False
+    top_threads: list[ThreadSummary] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
             "year": self.year,
             "scope_label": self.scope_label,
             "channels_scanned": self.channels_scanned,
+            "threads_scanned": self.threads_scanned,
+            "include_thread_posts": self.include_thread_posts,
             "messages_scanned": self.messages_scanned,
             "media_posts_count": self.media_posts_count,
             "paired_posts_count": self.paired_posts_count,
@@ -200,6 +232,7 @@ class YearlySummary:
             "top_emojis": [e.to_dict() for e in self.top_emojis],
             "top_users": [u.to_dict() for u in self.top_users],
             "top_channels": [c.to_dict() for c in self.top_channels],
+            "top_threads": [t.to_dict() for t in self.top_threads],
         }
 
 
@@ -225,16 +258,16 @@ def get_year_bounds(year: int) -> tuple[datetime.datetime, datetime.datetime]:
 def parse_summary_args(
     tokens: list[str],
     default_year: Optional[int] = None,
-) -> tuple[int, bool, Optional[int]]:
+) -> tuple[int, bool, Optional[int], bool]:
     """
     Parses arguments for `!summary`.
+    Returns `(year, scan_all, channel_id, include_thread_posts)`.
     Accepted combinations (order-independent):
-      - `!summary`                  -> (default_year, False, None)
-      - `!summary 2025`             -> (2025, False, None)
-      - `!summary all`              -> (default_year, True, None)
-      - `!summary 2025 all`         -> (2025, True, None)
-      - `!summary #channel`         -> (default_year, False, channel_id)
-      - `!summary 2025 #channel`    -> (2025, False, channel_id)
+      - `!summary`                  -> (default_year, False, None, False)
+      - `!summary 2025`             -> (2025, False, None, False)
+      - `!summary all`              -> (default_year, True, None, False)
+      - `!summary 2025 all -r`      -> (2025, True, None, True)
+      - `!summary #channel -r`      -> (default_year, False, channel_id, True)
     """
     if default_year is None:
         default_year = datetime.datetime.now(datetime.timezone.utc).year
@@ -243,12 +276,17 @@ def parse_summary_args(
     year_set = False
     scan_all = False
     channel_id = None
+    include_thread_posts = False
 
     for raw in tokens:
         token = raw.strip()
         if not token:
             continue
         low = token.lower()
+
+        if low in ("-r", "--recursive"):
+            include_thread_posts = True
+            continue
 
         if low in ("all", "server", "guild"):
             if channel_id is not None:
@@ -285,10 +323,10 @@ def parse_summary_args(
             )
 
         raise ValueError(
-            f"Unrecognized argument `{token}`. Expected a year (e.g. `2026`), `all`, or a `#channel` mention."
+            f"Unrecognized argument `{token}`. Expected a year (e.g. `2026`), `all`, a `#channel` mention, or `-r`."
         )
 
-    return year, scan_all, channel_id
+    return year, scan_all, channel_id, include_thread_posts
 
 
 def normalize_emoji(emoji) -> EmojiInfo:
@@ -308,10 +346,36 @@ def normalize_emoji(emoji) -> EmojiInfo:
     return EmojiInfo(key=f"unicode:{name}", discord=name, plain=name)
 
 
+def _iter_component_texts(components) -> list[str]:
+    """Recursively extracts text content strings from Components V2 trees."""
+    texts: list[str] = []
+    stack = list(components or ())
+    seen: set[int] = set()
+    while stack:
+        comp = stack.pop()
+        if comp is None:
+            continue
+        cid = id(comp)
+        if cid in seen:
+            continue
+        seen.add(cid)
+
+        content = getattr(comp, "content", None)
+        if isinstance(content, str) and content:
+            texts.append(content)
+
+        for attr in ("children", "_children", "components"):
+            sub = getattr(comp, attr, None)
+            if isinstance(sub, (list, tuple)):
+                stack.extend(sub)
+    return texts
+
+
 def is_summary_message(message) -> bool:
     """
-    Returns True if a message is a Membedder yearly summary recap itself so that
-    attached thumbnails on old recap messages are never counted as shared media.
+    Returns True if a message is a Membedder yearly summary recap itself (whether
+    legacy multi-embed or Components V2) so that attached thumbnails on old recap
+    messages are never counted as shared media.
     """
     for emb in getattr(message, "embeds", None) or ():
         title = getattr(emb, "title", None) or ""
@@ -321,6 +385,13 @@ def is_summary_message(message) -> bool:
         footer_text = getattr(footer, "text", None) or ""
         if "Original message + Membedder reply reactions merged" in footer_text:
             return True
+
+    for text in _iter_component_texts(getattr(message, "components", None)):
+        if SUMMARY_TEXT_TITLE_RE.search(text):
+            return True
+        if "Original message + Membedder reply reactions merged" in text:
+            return True
+
     return False
 
 
@@ -660,6 +731,120 @@ async def _fetch_message_reactions(message) -> list[tuple[int, str, Optional[str
     return results
 
 
+def is_thread_channel(channel) -> bool:
+    """Returns True if `channel` is a Discord Thread (or test double flagged as a thread)."""
+    if isinstance(channel, discord.Thread):
+        return True
+    return bool(getattr(channel, "is_thread", False))
+
+
+async def discover_channel_threads(
+    parent_channels: list,
+    year: int,
+    guild=None,
+) -> list:
+    """
+    Discovers readable active and archived threads belonging to `parent_channels`
+    that could contain messages from calendar year `year`.
+    Deduplicates by thread ID and skips threads archived before `year`-01-01 UTC.
+    """
+    if not parent_channels:
+        return []
+
+    start, _ = get_year_bounds(year)
+    parent_ids = {int(getattr(ch, "id", 0)) for ch in parent_channels}
+    seen: dict[int, object] = {}
+
+    guilds = []
+    seen_guild_ids: set[int] = set()
+    for candidate_guild in [guild, *(getattr(ch, "guild", None) for ch in parent_channels)]:
+        if candidate_guild is None:
+            continue
+        gid = int(getattr(candidate_guild, "id", id(candidate_guild)))
+        if gid not in seen_guild_ids:
+            seen_guild_ids.add(gid)
+            guilds.append(candidate_guild)
+
+    def can_read(thread) -> bool:
+        t_guild = getattr(thread, "guild", None)
+        me = getattr(t_guild, "me", None) if t_guild is not None else None
+        if me is None:
+            return True
+        perms_fn = getattr(thread, "permissions_for", None)
+        if not callable(perms_fn):
+            return True
+        perms = perms_fn(me)
+        return bool(perms.view_channel and perms.read_message_history)
+
+    # 1. Active threads via REST API (guild.active_threads) + cached channel.threads
+    for g in guilds:
+        active_fn = getattr(g, "active_threads", None)
+        if callable(active_fn):
+            try:
+                active_threads = await active_fn()
+                for th in active_threads or ():
+                    if getattr(th, "parent_id", None) in parent_ids and can_read(th):
+                        seen.setdefault(int(th.id), th)
+            except (discord.Forbidden, discord.HTTPException):
+                pass
+            except Exception:
+                pass
+
+    for ch in parent_channels:
+        for th in getattr(ch, "threads", None) or ():
+            if can_read(th):
+                seen.setdefault(int(th.id), th)
+
+    # 2. Archived threads (public + private when permitted), stopping early once archive_timestamp < start
+    async def collect_archived(iterator):
+        async for th in iterator:
+            archive_ts = getattr(th, "archive_timestamp", None)
+            if archive_ts is not None and archive_ts < start:
+                break
+            if can_read(th):
+                seen.setdefault(int(th.id), th)
+
+    for ch in parent_channels:
+        archived_fn = getattr(ch, "archived_threads", None)
+        if not callable(archived_fn):
+            continue
+
+        # Public archived threads
+        try:
+            await collect_archived(archived_fn(limit=None))
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+        except Exception:
+            pass
+
+        # Private archived threads (TextChannel only; ForumChannel does not accept `private`)
+        ch_guild = getattr(ch, "guild", None)
+        me = getattr(ch_guild, "me", None) if ch_guild is not None else None
+        has_manage_threads = False
+        if me is not None and callable(getattr(ch, "permissions_for", None)):
+            try:
+                has_manage_threads = bool(ch.permissions_for(me).manage_threads)
+            except Exception:
+                has_manage_threads = False
+
+        if has_manage_threads:
+            try:
+                await collect_archived(archived_fn(limit=None, private=True))
+            except (TypeError, discord.Forbidden, discord.HTTPException):
+                pass
+            except Exception:
+                pass
+        else:
+            try:
+                await collect_archived(archived_fn(limit=None, private=True, joined=True))
+            except (TypeError, discord.Forbidden, discord.HTTPException):
+                pass
+            except Exception:
+                pass
+
+    return list(seen.values())
+
+
 async def collect_yearly_summary(
     channels: list,
     year: int,
@@ -668,12 +853,19 @@ async def collect_yearly_summary(
     top_n: int = 3,
     tracker=None,
     progress_callback: Optional[Callable[[str], Awaitable[None]]] = None,
+    threads: Optional[list] = None,
+    include_thread_posts: bool = False,
 ) -> YearlySummary:
     """
-    Scans the given Discord text channels for calendar year `year`, pairs original
-    messages with Membedder replies, deduplicates `(user, emoji)` reactions across
-    each pair, and computes the Top N media posts, reaction emojis, reactors, and
-    most active channels (posts + reactions).
+    Scans the given Discord channels (and optional child `threads`) for calendar year `year`,
+    pairs original messages with Membedder replies, deduplicates `(user, emoji)` reactions
+    across each pair, and computes:
+      - Top N Most Reacted Media (excludes child thread posts unless `include_thread_posts=True`,
+        except when a thread itself is directly passed in `channels`)
+      - Top N Most Used Reaction Emojis (includes thread reactions)
+      - Top N Most Active Reactors (includes thread reactions)
+      - Top N Most Active Channels (posts + reactions in standard channels)
+      - Top N Most Active Threads (posts + reactions in threads, as a separate category)
     """
     start, end = get_year_bounds(year)
     fetch_after = start - datetime.timedelta(seconds=1)
@@ -694,60 +886,115 @@ async def collect_yearly_summary(
             except Exception:
                 pass
 
-    all_channel_groups: list[tuple[object, list[MediaGroup]]] = []
+    # Build deduplicated scan targets: (target, is_thread, eligible_for_top_media)
+    scan_targets: list[tuple[object, bool, bool]] = []
+    seen_target_ids: set[int] = set()
+
+    for ch in channels:
+        cid = int(getattr(ch, "id", 0))
+        if cid in seen_target_ids:
+            continue
+        seen_target_ids.add(cid)
+        target_is_thread = is_thread_channel(ch)
+        # Direct targets (whether standard channel or an explicitly targeted thread) are
+        # always eligible for Top N Most Reacted Media.
+        scan_targets.append((ch, target_is_thread, True))
+
+    for th in threads or ():
+        tid = int(getattr(th, "id", 0))
+        if tid in seen_target_ids:
+            continue
+        seen_target_ids.add(tid)
+        # Child threads discovered under standard channel(s) / server are only eligible
+        # for Top N Most Reacted Media when `include_thread_posts` (-r) is enabled.
+        scan_targets.append((th, True, bool(include_thread_posts)))
+
+    # Track (target, is_thread, eligible_for_top_media, groups)
+    all_target_groups: list[tuple[object, bool, bool, list[MediaGroup]]] = []
     channels_scanned = 0
+    threads_scanned = 0
     messages_scanned = 0
+
     channel_media_counts: Counter[int] = Counter()
     channel_reaction_counts: Counter[int] = Counter()
     channel_names: dict[int, str] = {}
 
-    total_channels = len(channels)
-    for idx, channel in enumerate(channels, start=1):
-        ch_id = int(getattr(channel, "id", 0))
-        ch_name = getattr(channel, "name", str(ch_id))
-        channel_names[ch_id] = ch_name
+    thread_media_counts: Counter[int] = Counter()
+    thread_reaction_counts: Counter[int] = Counter()
+    thread_meta: dict[int, tuple[str, Optional[int], Optional[str]]] = {}
+
+    total_targets = len(scan_targets)
+    for idx, (target, target_is_thread, eligible_for_top_media) in enumerate(scan_targets, start=1):
+        t_id = int(getattr(target, "id", 0))
+        t_name = getattr(target, "name", str(t_id))
+        if target_is_thread:
+            parent = getattr(target, "parent", None)
+            parent_id = getattr(target, "parent_id", None)
+            if parent_id is None and parent is not None:
+                parent_id = getattr(parent, "id", None)
+            parent_name = getattr(parent, "name", None) if parent is not None else None
+            if parent_name is None and parent_id is not None:
+                parent_name = channel_names.get(int(parent_id))
+            thread_meta[t_id] = (
+                t_name,
+                int(parent_id) if parent_id is not None else None,
+                parent_name,
+            )
+            label_prefix = "thread"
+        else:
+            channel_names[t_id] = t_name
+            label_prefix = "channel"
+
         await report(
-            f"Scanning messages in **#{ch_name}** ({idx}/{total_channels})…",
+            f"Scanning messages in {label_prefix} **#{t_name}** ({idx}/{total_targets})…",
             force=(idx == 1),
         )
-        channel_msgs = []
+        target_msgs = []
         try:
-            async for msg in channel.history(
+            async for msg in target.history(
                 limit=None,
                 after=fetch_after,
                 before=fetch_before,
                 oldest_first=True,
             ):
-                channel_msgs.append(msg)
-                if len(channel_msgs) % 1000 == 0:
+                target_msgs.append(msg)
+                if len(target_msgs) % 1000 == 0:
                     await report(
-                        f"Scanning messages in **#{ch_name}** ({idx}/{total_channels}) — "
-                        f"{messages_scanned + len(channel_msgs):,} messages read…"
+                        f"Scanning messages in {label_prefix} **#{t_name}** ({idx}/{total_targets}) — "
+                        f"{messages_scanned + len(target_msgs):,} messages read…"
                     )
         except (discord.Forbidden, discord.HTTPException):
             continue
 
-        channels_scanned += 1
+        if target_is_thread:
+            threads_scanned += 1
+        else:
+            channels_scanned += 1
+
         groups, in_year_count = build_media_groups(
-            channel_msgs,
+            target_msgs,
             bot_user_id=bot_user_id,
             start=start,
             end=end,
             tracked_bot_to_orig=tracked_reverse,
         )
         messages_scanned += in_year_count
-        channel_media_counts[ch_id] += len(groups)
-        if groups:
-            all_channel_groups.append((channel, groups))
+        if target_is_thread:
+            thread_media_counts[t_id] += len(groups)
+        else:
+            channel_media_counts[t_id] += len(groups)
 
-    total_media_posts = sum(len(groups) for _, groups in all_channel_groups)
+        if groups:
+            all_target_groups.append((target, target_is_thread, eligible_for_top_media, groups))
+
+    total_media_posts = sum(len(groups) for _, _, _, groups in all_target_groups)
     paired_posts_count = sum(
-        1 for _, groups in all_channel_groups for g in groups if g.bot_replies
+        1 for _, _, _, groups in all_target_groups for g in groups if g.bot_replies
     )
 
-    reacted_groups: list[tuple[object, MediaGroup]] = [
-        (ch, g)
-        for ch, groups in all_channel_groups
+    reacted_groups: list[tuple[object, bool, bool, MediaGroup]] = [
+        (target, target_is_thread, eligible_for_top_media, g)
+        for target, target_is_thread, eligible_for_top_media, groups in all_target_groups
         for g in groups
         if any(getattr(m, "reactions", None) for m in g.all_messages)
     ]
@@ -770,7 +1017,7 @@ async def collect_yearly_summary(
     deduplicated_overlaps = 0
 
     total_to_fetch = len(reacted_groups)
-    for idx, (channel, group) in enumerate(reacted_groups, start=1):
+    for idx, (target, target_is_thread, eligible_for_top_media, group) in enumerate(reacted_groups, start=1):
         if idx % 25 == 0 or idx == total_to_fetch:
             await report(
                 f"Fetching reactions: **{idx:,} / {total_to_fetch:,}** reacted media posts…"
@@ -801,8 +1048,11 @@ async def collect_yearly_summary(
         deduplicated_overlaps += max(0, raw_total - deduped_count)
         total_reactions += deduped_count
 
-        ch_id = int(getattr(channel, "id", 0))
-        channel_reaction_counts[ch_id] += deduped_count
+        t_id = int(getattr(target, "id", 0))
+        if target_is_thread:
+            thread_reaction_counts[t_id] += deduped_count
+        else:
+            channel_reaction_counts[t_id] += deduped_count
 
         post_emoji_counter: Counter[str] = Counter()
         post_reactors: set[int] = set()
@@ -816,6 +1066,9 @@ async def collect_yearly_summary(
         for uid in post_reactors:
             user_posts_counts[uid] += 1
 
+        if not eligible_for_top_media:
+            continue
+
         breakdown = [
             (emoji_registry[ekey], cnt)
             for ekey, cnt in sorted(
@@ -825,12 +1078,12 @@ async def collect_yearly_summary(
         ]
 
         primary = group.primary
-        ch_name = getattr(channel, "name", str(ch_id))
+        t_name = getattr(target, "name", str(t_id))
         thumb_url, video_url = extract_media_urls(group)
         post_summaries.append(
             MediaPostSummary(
-                channel_id=ch_id,
-                channel_name=ch_name,
+                channel_id=t_id,
+                channel_name=t_name,
                 original_message_id=int(primary.id),
                 bot_message_ids=[int(b.id) for b in group.bot_replies],
                 author_id=int(primary.author.id),
@@ -882,7 +1135,11 @@ async def collect_yearly_summary(
     # Enrich Top N media authors and Top N reactors with server-specific nicknames & avatars
     # (reaction.users() returns global User objects rather than guild Member objects).
     guild = next(
-        (getattr(ch, "guild", None) for ch in channels if getattr(ch, "guild", None) is not None),
+        (
+            getattr(target, "guild", None)
+            for target, _, _ in scan_targets
+            if getattr(target, "guild", None) is not None
+        ),
         None,
     )
     if guild is not None:
@@ -946,10 +1203,40 @@ async def collect_yearly_summary(
         key=lambda c: (-c.activity_score, -c.media_posts, -c.reactions, c.channel_id),
     )[:top_n]
 
+    all_active_thread_ids = set(thread_media_counts.keys()) | set(thread_reaction_counts.keys())
+    thread_summaries = []
+    for tid in all_active_thread_ids:
+        posts = thread_media_counts[tid]
+        reacts = thread_reaction_counts[tid]
+        score = posts + reacts
+        if score <= 0:
+            continue
+        t_name, parent_id, parent_name = thread_meta.get(tid, (str(tid), None, None))
+        if parent_name is None and parent_id is not None:
+            parent_name = channel_names.get(parent_id)
+        thread_summaries.append(
+            ThreadSummary(
+                thread_id=tid,
+                thread_name=t_name,
+                parent_channel_id=parent_id,
+                parent_channel_name=parent_name,
+                media_posts=posts,
+                reactions=reacts,
+                activity_score=score,
+            )
+        )
+
+    top_threads = sorted(
+        thread_summaries,
+        key=lambda t: (-t.activity_score, -t.media_posts, -t.reactions, t.thread_id),
+    )[:top_n]
+
     return YearlySummary(
         year=year,
         scope_label=scope_label,
         channels_scanned=channels_scanned,
+        threads_scanned=threads_scanned,
+        include_thread_posts=bool(include_thread_posts),
         messages_scanned=messages_scanned,
         media_posts_count=total_media_posts,
         paired_posts_count=paired_posts_count,
@@ -960,6 +1247,7 @@ async def collect_yearly_summary(
         top_emojis=top_emojis,
         top_users=top_users,
         top_channels=top_channels,
+        top_threads=top_threads,
     )
 
 
@@ -1075,139 +1363,423 @@ async def _extract_video_frame_bytes(video_url: str) -> Optional[bytes]:
                 pass
 
 
+def _format_overview_lines(summary: YearlySummary) -> list[str]:
+    overview_lines = [
+        f"**Scope:** {summary.scope_label}",
+        f"**Media posts:** {summary.media_posts_count:,} ({summary.paired_posts_count:,} via Membedder)",
+        f"**Total reactions:** {summary.total_reactions:,}"
+        + (
+            f" ({summary.deduplicated_overlaps:,} duplicate orig+bot merged)"
+            if summary.deduplicated_overlaps > 0
+            else ""
+        ),
+    ]
+    if summary.threads_scanned > 0:
+        thread_note = f"**Threads scanned:** {summary.threads_scanned:,}"
+        if summary.channels_scanned > 0:
+            if summary.include_thread_posts:
+                thread_note += " *(included in Images of the Year via `-r`)*"
+            else:
+                thread_note += " *(excluded from Images of the Year; add `-r` to include)*"
+        overview_lines.append(thread_note)
+    return overview_lines
+
+
+def _format_emoji_lines(summary: YearlySummary) -> str:
+    if summary.top_emojis:
+        return "\n".join(
+            f"{_rank_prefix(idx)} {item.emoji.discord} — **{item.count:,}** use{'s' if item.count != 1 else ''}"
+            for idx, item in enumerate(summary.top_emojis)
+        )
+    return "No reactions found."
+
+
+def _format_channel_lines(summary: YearlySummary) -> str:
+    if summary.top_channels:
+        return "\n".join(
+            f"{_rank_prefix(idx)} <#{ch.channel_id}> — **{ch.activity_score:,}** "
+            f"(**{ch.media_posts:,}** post{'s' if ch.media_posts != 1 else ''} + "
+            f"**{ch.reactions:,}** reaction{'s' if ch.reactions != 1 else ''})"
+            for idx, ch in enumerate(summary.top_channels)
+        )
+    return "No active channels found."
+
+
+def _format_thread_lines(summary: YearlySummary) -> str:
+    if summary.top_threads:
+        thread_lines = []
+        for idx, th in enumerate(summary.top_threads):
+            parent_hint = (
+                f" (in <#{th.parent_channel_id}>)"
+                if th.parent_channel_id and summary.channels_scanned != 1
+                else ""
+            )
+            thread_lines.append(
+                f"{_rank_prefix(idx)} <#{th.thread_id}>{parent_hint} — **{th.activity_score:,}** "
+                f"(**{th.media_posts:,}** post{'s' if th.media_posts != 1 else ''} + "
+                f"**{th.reactions:,}** reaction{'s' if th.reactions != 1 else ''})"
+            )
+        return "\n".join(thread_lines)
+    return "No active threads found."
+
+
+def _format_media_entry_text(idx: int, post: MediaPostSummary, include_header: bool = True) -> str:
+    medal = _rank_prefix(idx)
+    date_str = post.created_at.strftime("%Y-%m-%d")
+    emoji_str = " ".join(
+        f"{einfo.discord}×{cnt}" for einfo, cnt in post.emoji_breakdown[:5]
+    )
+    links = f"[Jump to post]({post.jump_url})"
+    if post.bot_jump_url:
+        links += f" · [Membedder reply]({post.bot_jump_url})"
+    snippet = _truncate_inline(post.preview, max_len=110)
+    snippet = snippet.replace("[", "\\[").replace("]", "\\]")
+
+    lines: list[str] = []
+    if include_header:
+        lines.append(f"{medal} **#{idx + 1} — {post.author_name}**")
+    lines.extend([
+        f"**{post.reaction_count:,}** reaction{'s' if post.reaction_count != 1 else ''} "
+        f"({post.unique_reactor_count:,} user{'s' if post.unique_reactor_count != 1 else ''}) "
+        f"· <#{post.channel_id}> · `{date_str}`",
+        links + (f" · {emoji_str}" if emoji_str else ""),
+    ])
+    if snippet and snippet != "(media)":
+        lines.append(f"*{snippet}*")
+    return "\n".join(lines)
+
+
+def _format_user_entry_text(idx: int, user: UserSummary) -> str:
+    medal = _rank_prefix(idx)
+    return (
+        f"{medal} **#{idx + 1} — {user.display_name}**\n"
+        f"<@{user.user_id}> — **{user.reaction_count:,}** "
+        f"reaction{'s' if user.reaction_count != 1 else ''} "
+        f"across **{user.posts_reacted:,}** post{'s' if user.posts_reacted != 1 else ''}"
+    )
+
+
+def _is_valid_media_uri(url: Optional[str]) -> bool:
+    if not isinstance(url, str):
+        return False
+    return _is_http_url(url) or url.startswith("attachment://")
+
+
+def _item_char_count(item) -> int:
+    return sum(len(t) for t in _iter_component_texts([item]))
+
+
+def _extract_attachment_filenames(view: discord.ui.LayoutView) -> set[str]:
+    """Returns attachment filenames referenced via `attachment://...` thumbnails in a LayoutView."""
+    names: set[str] = set()
+    stack = list(getattr(view, "children", None) or ())
+    seen: set[int] = set()
+    while stack:
+        comp = stack.pop()
+        if comp is None:
+            continue
+        cid = id(comp)
+        if cid in seen:
+            continue
+        seen.add(cid)
+
+        media = getattr(comp, "media", None)
+        url = getattr(media, "url", None) if media is not None else None
+        if isinstance(url, str) and url.startswith("attachment://"):
+            names.add(url[len("attachment://"):])
+
+        accessory = getattr(comp, "accessory", None)
+        if accessory is not None:
+            stack.append(accessory)
+
+        for attr in ("children", "_children"):
+            sub = getattr(comp, attr, None)
+            if isinstance(sub, (list, tuple)):
+                stack.extend(sub)
+    return names
+
+
+def build_status_view(text: str) -> discord.ui.LayoutView:
+    """Builds a minimal Components V2 status view so progress messages can be edited into a recap view."""
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(discord.ui.TextDisplay(text))
+    return view
+
+
+def _build_category_containers(
+    heading: str,
+    accent_color: int,
+    row_items: list[discord.ui.Item],
+) -> list[discord.ui.Container]:
+    """
+    Packs all ranked items of a single category into one Container block (splitting
+    only if a large --top N would exceed Discord's Components V2 message limits).
+    """
+    max_container_components = _MAX_V2_COMPONENTS - 2  # reserve room for footer
+    max_container_chars = _MAX_V2_TEXT_CHARS - 200
+
+    containers: list[discord.ui.Container] = []
+    chunk_idx = 0
+    cur_children: list[discord.ui.Item] = []
+    cur_components = 0
+    cur_chars = 0
+
+    def start_new():
+        nonlocal cur_children, cur_components, cur_chars, chunk_idx
+        title = heading if chunk_idx == 0 else f"{heading} *(cont.)*"
+        header = discord.ui.TextDisplay(title)
+        cur_children = [header]
+        cur_components = 1 + header._total_count  # container + header
+        cur_chars = len(title)
+
+    start_new()
+
+    for item in row_items:
+        need_sep = len(cur_children) > 1
+        added_components = item._total_count + (1 if need_sep else 0)
+        added_chars = _item_char_count(item)
+
+        if len(cur_children) > 1 and (
+            cur_components + added_components > max_container_components
+            or cur_chars + added_chars > max_container_chars
+        ):
+            containers.append(discord.ui.Container(*cur_children, accent_color=accent_color))
+            chunk_idx += 1
+            start_new()
+            need_sep = False
+            added_components = item._total_count
+
+        if need_sep:
+            cur_children.append(discord.ui.Separator())
+        cur_children.append(item)
+        cur_components += added_components
+        cur_chars += added_chars
+
+    if cur_children:
+        containers.append(discord.ui.Container(*cur_children, accent_color=accent_color))
+
+    return containers
+
+
+def build_summary_views(
+    summary: YearlySummary,
+    thumbnail_overrides: Optional[dict[int, str]] = None,
+) -> list[discord.ui.LayoutView]:
+    """
+    Builds a Components V2 layout where places #1, #2, #3 of each category live
+    together inside the same Container block while preserving per-item thumbnails
+    and user avatars:
+      - Block 1: Overview + Year in emojis + Topics of the Year + Threads of the Year
+      - Block 2: Images of the Year (#1, #2, #3 together, each with its media thumbnail)
+      - Block 3: Emoji spammers (#1, #2, #3 together, each with their user avatar)
+    For Top 3 (default), all blocks fit cleanly inside a single LayoutView message.
+    """
+    overrides = thumbnail_overrides or {}
+    containers: list[discord.ui.Container] = []
+
+    # 1. Overview + Year in emojis + Topics of the Year + Threads
+    overview_children: list[discord.ui.Item] = [
+        discord.ui.TextDisplay(
+            f"## 📊 {summary.year} Media Recap\n" + "\n".join(_format_overview_lines(summary))
+        ),
+        discord.ui.Separator(),
+        discord.ui.TextDisplay(f"### 🎭 Year in emojis\n{_format_emoji_lines(summary)}"),
+    ]
+
+    if summary.channels_scanned > 0 or summary.top_channels:
+        overview_children.append(discord.ui.Separator())
+        overview_children.append(
+            discord.ui.TextDisplay(f"### 📣 Topics of the Year\n{_format_channel_lines(summary)}")
+        )
+
+    if summary.threads_scanned > 0 or summary.top_threads:
+        overview_children.append(discord.ui.Separator())
+        overview_children.append(
+            discord.ui.TextDisplay(
+                f"### 🧵 Threads of the Year\n{_format_thread_lines(summary)}"
+            )
+        )
+
+    if not summary.top_media:
+        overview_children.append(discord.ui.Separator())
+        overview_children.append(
+            discord.ui.TextDisplay("### 🏆 Images of the Year\nNo reacted media posts found in this period.")
+        )
+
+    if not summary.top_users:
+        overview_children.append(discord.ui.Separator())
+        overview_children.append(
+            discord.ui.TextDisplay("### ⚡ Emoji spammers\nNo reactors found.")
+        )
+
+    containers.append(discord.ui.Container(*overview_children, accent_color=OVERVIEW_COLOR))
+
+    # 2. Images of the Year (#1, #2, #3 in ONE block, each with its own thumbnail)
+    if summary.top_media:
+        media_rows: list[discord.ui.Item] = []
+        for idx, post in enumerate(summary.top_media):
+            text = _format_media_entry_text(idx, post, include_header=True)
+            thumb_url = overrides.get(post.original_message_id, post.thumbnail_url)
+            if _is_valid_media_uri(thumb_url):
+                media_rows.append(
+                    discord.ui.Section(
+                        discord.ui.TextDisplay(text),
+                        accessory=discord.ui.Thumbnail(thumb_url),
+                    )
+                )
+            else:
+                media_rows.append(discord.ui.TextDisplay(text))
+
+        containers.extend(
+            _build_category_containers("### 🏆 Images of the Year", IMAGES_COLOR, media_rows)
+        )
+
+    # 3. Emoji spammers (#1, #2, #3 in ONE block, each with their own avatar)
+    if summary.top_users:
+        user_rows: list[discord.ui.Item] = []
+        for idx, user in enumerate(summary.top_users):
+            text = _format_user_entry_text(idx, user)
+            if _is_valid_media_uri(user.avatar_url):
+                user_rows.append(
+                    discord.ui.Section(
+                        discord.ui.TextDisplay(text),
+                        accessory=discord.ui.Thumbnail(user.avatar_url),
+                    )
+                )
+            else:
+                user_rows.append(discord.ui.TextDisplay(text))
+
+        containers.extend(
+            _build_category_containers("### ⚡ Emoji spammers", SPAMMERS_COLOR, user_rows)
+        )
+
+    # Pack containers into LayoutViews respecting Discord's 40-component & 4000-char limits
+    footer_reserve_chars = max(len(SUMMARY_FOOTER_TEXT) + 10, 80)
+    packed_groups: list[list[discord.ui.Container]] = []
+    cur_group: list[discord.ui.Container] = []
+    cur_components = 0
+    cur_chars = 0
+
+    for container in containers:
+        c_comp = container._total_count
+        c_chars = _item_char_count(container)
+        if cur_group and (
+            cur_components + c_comp + 1 > _MAX_V2_COMPONENTS
+            or cur_chars + c_chars + footer_reserve_chars > _MAX_V2_TEXT_CHARS
+        ):
+            packed_groups.append(cur_group)
+            cur_group = []
+            cur_components = 0
+            cur_chars = 0
+        cur_group.append(container)
+        cur_components += c_comp
+        cur_chars += c_chars
+
+    if cur_group:
+        packed_groups.append(cur_group)
+
+    views: list[discord.ui.LayoutView] = []
+    total_parts = len(packed_groups)
+    for part_idx, group in enumerate(packed_groups, start=1):
+        view = discord.ui.LayoutView(timeout=None)
+        for container in group:
+            view.add_item(container)
+        if part_idx == total_parts:
+            view.add_item(discord.ui.TextDisplay(f"-# {SUMMARY_FOOTER_TEXT}"))
+        else:
+            view.add_item(
+                discord.ui.TextDisplay(
+                    f"-# 📊 {summary.year} Media Recap · Part {part_idx}/{total_parts}"
+                )
+            )
+        views.append(view)
+
+    return views
+
+
 def build_summary_embeds(
     summary: YearlySummary,
     thumbnail_overrides: Optional[dict[int, str]] = None,
 ) -> list[discord.Embed]:
     """
-    Builds a multi-embed Discord recap layout (up to 7 embeds for Top 3, well within
-    Discord's 10-embed-per-message limit):
-      - Embed 1: Overview + Top N Emojis + Top N Most Active Channels (posts + reactions)
-      - Embeds 2..(1+N): One compact card per Top N Most Reacted Media with small thumbnail & author avatar
-      - Next N embeds: One compact card per Top N Most Active Reactors with user avatar alongside username
+    Builds a grouped legacy embed layout (at most 3 embeds: Overview, Images of the Year,
+    and Emoji spammers) where places #1, #2, #3 of each category stay in the same block.
     """
     overrides = thumbnail_overrides or {}
     embeds: list[discord.Embed] = []
 
-    # 1. Overview + Top Emojis + Top Channels
     overview = discord.Embed(
         title=f"📊 {summary.year} Media Recap",
-        description=(
-            f"**Scope:** {summary.scope_label}\n"
-            f"**Media posts:** {summary.media_posts_count:,} "
-            f"({summary.paired_posts_count:,} via Membedder)\n"
-            f"**Total reactions:** {summary.total_reactions:,}"
-            + (
-                f" ({summary.deduplicated_overlaps:,} duplicate orig+bot merged)"
-                if summary.deduplicated_overlaps > 0
-                else ""
-            )
-        ),
+        description="\n".join(_format_overview_lines(summary)),
         color=OVERVIEW_COLOR,
     )
 
-    if summary.top_emojis:
-        emoji_lines = [
-            f"{_rank_prefix(idx)} {item.emoji.discord} — **{item.count:,}** use{'s' if item.count != 1 else ''}"
-            for idx, item in enumerate(summary.top_emojis)
-        ]
-        emoji_val = "\n".join(emoji_lines)
-    else:
-        emoji_val = "No reactions found."
-
     overview.add_field(
-        name=f"🎭 Top {summary.top_n} Most Used Reaction Emojis",
-        value=emoji_val[:1024],
+        name="🎭 Year in emojis",
+        value=_format_emoji_lines(summary)[:1024],
         inline=False,
     )
 
-    if summary.top_channels:
-        channel_lines = [
-            f"{_rank_prefix(idx)} <#{ch.channel_id}> — **{ch.activity_score:,}** "
-            f"(**{ch.media_posts:,}** post{'s' if ch.media_posts != 1 else ''} + "
-            f"**{ch.reactions:,}** reaction{'s' if ch.reactions != 1 else ''})"
-            for idx, ch in enumerate(summary.top_channels)
-        ]
-        channel_val = "\n".join(channel_lines)
-    else:
-        channel_val = "No active channels found."
+    if summary.channels_scanned > 0 or summary.top_channels:
+        overview.add_field(
+            name="📣 Topics of the Year",
+            value=_format_channel_lines(summary)[:1024],
+            inline=False,
+        )
 
-    overview.add_field(
-        name=f"📣 Top {summary.top_n} Most Active Channels (posts + reactions)",
-        value=channel_val[:1024],
-        inline=False,
-    )
+    if summary.threads_scanned > 0 or summary.top_threads:
+        overview.add_field(
+            name="🧵 Threads of the Year",
+            value=_format_thread_lines(summary)[:1024],
+            inline=False,
+        )
 
     if not summary.top_media:
         overview.add_field(
-            name=f"🏆 Top {summary.top_n} Most Reacted Media",
+            name="🏆 Images of the Year",
             value="No reacted media posts found in this period.",
             inline=False,
         )
 
     if not summary.top_users:
         overview.add_field(
-            name=f"⚡ Top {summary.top_n} Most Active Reactors",
+            name="⚡ Emoji spammers",
             value="No reactors found.",
             inline=False,
         )
 
     embeds.append(overview)
 
-    # 2. Top N Most Reacted Media (individual compact cards with small thumbnail + author avatar)
-    for idx, post in enumerate(summary.top_media):
-        medal = _rank_prefix(idx)
-        date_str = post.created_at.strftime("%Y-%m-%d")
-        emoji_str = " ".join(
-            f"{einfo.discord}×{cnt}" for einfo, cnt in post.emoji_breakdown[:5]
-        )
-        links = f"[Jump to post]({post.jump_url})"
-        if post.bot_jump_url:
-            links += f" · [Membedder reply]({post.bot_jump_url})"
-        snippet = _truncate_inline(post.preview, max_len=110)
-        snippet = snippet.replace("[", "\\[").replace("]", "\\]")
-
-        desc_lines = [
-            f"**{post.reaction_count:,}** reaction{'s' if post.reaction_count != 1 else ''} "
-            f"({post.unique_reactor_count:,} user{'s' if post.unique_reactor_count != 1 else ''}) "
-            f"· <#{post.channel_id}> · `{date_str}`",
-            links + (f" · {emoji_str}" if emoji_str else ""),
-        ]
-        if snippet and snippet != "(media)":
-            desc_lines.append(f"*{snippet}*")
-
+    # 2. Images of the Year (all ranks grouped in one embed block)
+    if summary.top_media:
         media_embed = discord.Embed(
-            description="\n".join(desc_lines),
-            color=_rank_color(idx),
+            title="🏆 Images of the Year",
+            color=IMAGES_COLOR,
         )
-        media_embed.set_author(
-            name=f"{medal} #{idx + 1} Most Reacted Media — {post.author_name}",
-            url=post.jump_url or None,
-            icon_url=post.author_avatar_url or None,
-        )
-
-        thumb_url = overrides.get(post.original_message_id, post.thumbnail_url)
-        if thumb_url:
-            media_embed.set_thumbnail(url=thumb_url)
-
+        for idx, post in enumerate(summary.top_media):
+            medal = _rank_prefix(idx)
+            media_embed.add_field(
+                name=f"{medal} #{idx + 1} — {post.author_name}"[:256],
+                value=_format_media_entry_text(idx, post, include_header=False)[:1024],
+                inline=False,
+            )
+        top_post = summary.top_media[0]
+        top_thumb = overrides.get(top_post.original_message_id, top_post.thumbnail_url)
+        if top_thumb:
+            media_embed.set_thumbnail(url=top_thumb)
         embeds.append(media_embed)
 
-    # 3. Top N Most Active Reactors (individual compact cards with user avatar alongside username)
-    for idx, user in enumerate(summary.top_users):
-        medal = _rank_prefix(idx)
-        user_embed = discord.Embed(
-            description=(
-                f"<@{user.user_id}> — **{user.reaction_count:,}** "
-                f"reaction{'s' if user.reaction_count != 1 else ''} "
-                f"across **{user.posts_reacted:,}** post{'s' if user.posts_reacted != 1 else ''}"
-            ),
-            color=_rank_color(idx),
+    # 3. Emoji spammers (all ranks grouped in one embed block)
+    if summary.top_users:
+        user_lines = [_format_user_entry_text(idx, user) for idx, user in enumerate(summary.top_users)]
+        users_embed = discord.Embed(
+            title="⚡ Emoji spammers",
+            description="\n\n".join(user_lines)[:4096],
+            color=SPAMMERS_COLOR,
         )
-        user_embed.set_author(
-            name=f"{medal} #{idx + 1} Most Active Reactor — {user.display_name}",
-            icon_url=user.avatar_url or None,
-        )
-        embeds.append(user_embed)
+        if summary.top_users[0].avatar_url:
+            users_embed.set_thumbnail(url=summary.top_users[0].avatar_url)
+        embeds.append(users_embed)
 
     embeds[-1].set_footer(text=SUMMARY_FOOTER_TEXT)
     return embeds
@@ -1220,15 +1792,17 @@ def build_summary_embed(summary: YearlySummary) -> discord.Embed:
 
 async def prepare_summary_payload(
     summary: YearlySummary,
-) -> tuple[list[discord.Embed], list[discord.File]]:
+) -> list[tuple[discord.ui.LayoutView, list[discord.File]]]:
     """
-    Prepares `(embeds, files)` for sending to Discord:
-    - Downloads Discord-CDN thumbnails for Top N media posts as permanent `attachment://`
-      files so they never expire after 24 hours.
-    - Extracts a small JPEG frame via ffmpeg for video-only Top N media posts.
+    Prepares a list of `(view, files)` message payloads for sending to Discord:
+    - Downloads Discord-CDN thumbnails for Images of the Year as permanent
+      `attachment://` files so they never expire after 24 hours.
+    - Extracts a small JPEG frame via ffmpeg for video-only entries.
+    - Groups places #1, #2, #3 of each category into the same Components V2
+      Container block while preserving every item's thumbnail/avatar.
     """
     thumbnail_overrides: dict[int, str] = {}
-    files: list[discord.File] = []
+    files_by_name: dict[str, discord.File] = {}
 
     if summary.top_media:
         async with aiohttp.ClientSession() as session:
@@ -1239,7 +1813,7 @@ async def prepare_summary_payload(
                         if downloaded is not None:
                             data, ext = downloaded
                             fname = f"thumb_{idx}{ext}"
-                            files.append(discord.File(io.BytesIO(data), filename=fname))
+                            files_by_name[fname] = discord.File(io.BytesIO(data), filename=fname)
                             thumbnail_overrides[post.original_message_id] = f"attachment://{fname}"
                             continue
                     thumbnail_overrides[post.original_message_id] = post.thumbnail_url
@@ -1247,11 +1821,18 @@ async def prepare_summary_payload(
                     frame_bytes = await _extract_video_frame_bytes(post.video_url)
                     if frame_bytes:
                         fname = f"thumb_{idx}.jpg"
-                        files.append(discord.File(io.BytesIO(frame_bytes), filename=fname))
+                        files_by_name[fname] = discord.File(io.BytesIO(frame_bytes), filename=fname)
                         thumbnail_overrides[post.original_message_id] = f"attachment://{fname}"
 
-    embeds = build_summary_embeds(summary, thumbnail_overrides=thumbnail_overrides)
-    return embeds, files
+    views = build_summary_views(summary, thumbnail_overrides=thumbnail_overrides)
+    payloads: list[tuple[discord.ui.LayoutView, list[discord.File]]] = []
+    for view in views:
+        referenced = _extract_attachment_filenames(view)
+        chunk_files = [
+            f for fname, f in files_by_name.items() if fname in referenced
+        ]
+        payloads.append((view, chunk_files))
+    return payloads
 
 
 def format_summary_text(summary: YearlySummary) -> str:
@@ -1259,12 +1840,14 @@ def format_summary_text(summary: YearlySummary) -> str:
     lines = [
         f"=== {summary.year} Discord Media Summary ===",
         f"Scope: {summary.scope_label}",
-        f"Channels scanned: {summary.channels_scanned} | Messages scanned: {summary.messages_scanned:,}",
+        f"Channels scanned: {summary.channels_scanned} | Threads scanned: {summary.threads_scanned} | "
+        f"Messages scanned: {summary.messages_scanned:,}",
         f"Media posts: {summary.media_posts_count:,} ({summary.paired_posts_count:,} paired with Membedder)",
         f"Total reactions (deduplicated): {summary.total_reactions:,} "
         f"(overlaps merged: {summary.deduplicated_overlaps:,})",
         "",
-        f"1. Top {summary.top_n} Most Reacted Media:",
+        "1. Images of the Year"
+        + (" (including thread posts via -r):" if summary.include_thread_posts and summary.threads_scanned > 0 else ":"),
     ]
 
     if summary.top_media:
@@ -1289,7 +1872,7 @@ def format_summary_text(summary: YearlySummary) -> str:
         lines.append("  (none)")
 
     lines.append("")
-    lines.append(f"2. Top {summary.top_n} Most Used Reaction Emojis:")
+    lines.append("2. Year in emojis:")
     if summary.top_emojis:
         for idx, item in enumerate(summary.top_emojis, start=1):
             lines.append(f"  #{idx} — {item.emoji.plain} ({item.count:,} uses)")
@@ -1297,7 +1880,7 @@ def format_summary_text(summary: YearlySummary) -> str:
         lines.append("  (none)")
 
     lines.append("")
-    lines.append(f"3. Top {summary.top_n} Users Who Reacted the Most:")
+    lines.append("3. Emoji spammers:")
     if summary.top_users:
         for idx, user in enumerate(summary.top_users, start=1):
             lines.append(
@@ -1308,12 +1891,24 @@ def format_summary_text(summary: YearlySummary) -> str:
         lines.append("  (none)")
 
     lines.append("")
-    lines.append(f"4. Top {summary.top_n} Most Active Channels (posts + reactions):")
+    lines.append("4. Topics of the Year (posts + reactions):")
     if summary.top_channels:
         for idx, ch in enumerate(summary.top_channels, start=1):
             lines.append(
                 f"  #{idx} — #{ch.channel_name}: {ch.activity_score:,} total "
                 f"({ch.media_posts:,} posts + {ch.reactions:,} reactions)"
+            )
+    else:
+        lines.append("  (none)")
+
+    lines.append("")
+    lines.append("5. Threads of the Year (posts + reactions):")
+    if summary.top_threads:
+        for idx, th in enumerate(summary.top_threads, start=1):
+            parent_str = f" (in #{th.parent_channel_name})" if th.parent_channel_name else ""
+            lines.append(
+                f"  #{idx} — #{th.thread_name}{parent_str}: {th.activity_score:,} total "
+                f"({th.media_posts:,} posts + {th.reactions:,} reactions)"
             )
     else:
         lines.append("  (none)")

@@ -33,6 +33,7 @@ from dotenv import load_dotenv
 
 from summary import (
     collect_yearly_summary,
+    discover_channel_threads,
     format_summary_text,
     get_year_bounds,
     prepare_summary_payload,
@@ -82,6 +83,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Scan all readable text channels in --guild-id (or across all guilds if --guild-id is omitted).",
     )
     parser.add_argument(
+        "-r",
+        "--recursive",
+        action="store_true",
+        dest="include_thread_posts",
+        help="Include posts from child threads in Images of the Year (threads are always scanned for Threads of the Year and user stats).",
+    )
+    parser.add_argument(
         "--top",
         type=int,
         default=3,
@@ -118,11 +126,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-async def _resolve_target_channels(client: discord.Client, args) -> tuple[list, str]:
+async def _resolve_target_channels(client: discord.Client, args) -> tuple[list, list, str]:
     channels = []
+    thread_parents = []
 
     if args.channel_ids:
         seen = set()
+        resolved = []
         for cid in args.channel_ids:
             if cid in seen:
                 continue
@@ -130,15 +140,19 @@ async def _resolve_target_channels(client: discord.Client, args) -> tuple[list, 
             ch = client.get_channel(cid)
             if ch is None:
                 ch = await client.fetch_channel(cid)
-            channels.append(ch)
-        if len(channels) == 1:
-            ch = channels[0]
+            resolved.append(ch)
+            if hasattr(ch, "history"):
+                channels.append(ch)
+            if hasattr(ch, "archived_threads"):
+                thread_parents.append(ch)
+        if len(resolved) == 1:
+            ch = resolved[0]
             scope = f"#{getattr(ch, 'name', ch.id)}"
         else:
-            scope = f"{len(channels)} channels (" + ", ".join(
-                f"#{getattr(c, 'name', c.id)}" for c in channels[:5]
-            ) + (", …)" if len(channels) > 5 else ")")
-        return channels, scope
+            scope = f"{len(resolved)} channels (" + ", ".join(
+                f"#{getattr(c, 'name', c.id)}" for c in resolved[:5]
+            ) + (", …)" if len(resolved) > 5 else ")")
+        return channels, thread_parents, scope
 
     # Server-wide scan
     guilds = []
@@ -158,21 +172,30 @@ async def _resolve_target_channels(client: discord.Client, args) -> tuple[list, 
     for guild in guilds:
         me = guild.me
         text_channels = list(getattr(guild, "text_channels", None) or [])
-        if not text_channels:
+        forum_channels = list(getattr(guild, "forums", None) or [])
+        if not text_channels and not forum_channels:
             fetched = await guild.fetch_channels()
             text_channels = [c for c in fetched if isinstance(c, discord.TextChannel)]
+            forum_channels = [c for c in fetched if isinstance(c, discord.ForumChannel)]
         for ch in text_channels:
             if me is not None:
                 perms = ch.permissions_for(me)
                 if not (perms.view_channel and perms.read_message_history):
                     continue
             channels.append(ch)
+            thread_parents.append(ch)
+        for forum in forum_channels:
+            if me is not None:
+                perms = forum.permissions_for(me)
+                if not (perms.view_channel and perms.read_message_history):
+                    continue
+            thread_parents.append(forum)
 
     if len(guilds) == 1:
         scope = f"All readable channels in {guilds[0].name} ({len(channels)} channels)"
     else:
         scope = f"All readable channels across {len(guilds)} servers ({len(channels)} channels)"
-    return channels, scope
+    return channels, thread_parents, scope
 
 
 async def run_cli(args) -> int:
@@ -214,8 +237,8 @@ async def run_cli(args) -> int:
                     file=sys.stderr,
                 )
 
-            channels, scope_label = await _resolve_target_channels(client, args)
-            if not channels:
+            channels, thread_parents, scope_label = await _resolve_target_channels(client, args)
+            if not channels and not thread_parents:
                 print("[SUMMARY] No readable channels found to scan.", file=sys.stderr)
                 result_box["rc"] = 1
                 return
@@ -225,9 +248,19 @@ async def run_cli(args) -> int:
                     clean = msg.replace("**", "")
                     print(f"[SUMMARY] {clean}", file=sys.stderr)
 
+            discovered_threads = []
+            if thread_parents:
+                await progress("Discovering threads…")
+                discovered_threads = await discover_channel_threads(
+                    thread_parents,
+                    year=args.year,
+                )
+
             tracker = EmbedTracker()
             summary = await collect_yearly_summary(
                 channels=channels,
+                threads=discovered_threads,
+                include_thread_posts=args.include_thread_posts,
                 year=args.year,
                 bot_user_id=bot_id,
                 scope_label=scope_label,
@@ -252,26 +285,24 @@ async def run_cli(args) -> int:
                 target_ch = client.get_channel(post_cid)
                 if target_ch is None:
                     target_ch = await client.fetch_channel(post_cid)
-                embeds, thumb_files = await prepare_summary_payload(summary)
+                payloads = await prepare_summary_payload(summary)
                 try:
-                    # Discord allows up to 10 embeds per message; Top 3 uses at most 7
-                    for i in range(0, len(embeds), 10):
-                        chunk = embeds[i : i + 10]
-                        chunk_files = thumb_files if i == 0 else []
+                    for view, chunk_files in payloads:
                         await target_ch.send(
-                            embeds=chunk,
+                            view=view,
                             files=chunk_files,
                             allowed_mentions=discord.AllowedMentions.none(),
                         )
                 finally:
-                    for f in thumb_files:
-                        try:
-                            f.close()
-                        except Exception:
-                            pass
+                    for _, chunk_files in payloads:
+                        for f in chunk_files:
+                            try:
+                                f.close()
+                            except Exception:
+                                pass
                 if not args.quiet:
                     print(
-                        f"[SUMMARY] Posted embed summary to #{getattr(target_ch, 'name', post_cid)}",
+                        f"[SUMMARY] Posted summary to #{getattr(target_ch, 'name', post_cid)}",
                         file=sys.stderr,
                     )
         except Exception as exc:
