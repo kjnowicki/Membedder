@@ -3,6 +3,7 @@ import re
 import shutil
 import asyncio
 import subprocess
+from urllib.parse import urlparse
 import discord
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
@@ -53,6 +54,56 @@ intents.message_content = True
 bot = MembedderBot(command_prefix="!", intents=intents)
 
 URL_REGEX = r'(https?://(?:www\.|m\.)?(?:instagram\.com|x\.com|twitter\.com|reddit\.com|old\.reddit\.com|v\.redd\.it|facebook\.com|fb\.watch)/[^\s<>]+)'
+
+_INSTAGRAM_HOSTS = frozenset({
+    "instagram.com",
+    "www.instagram.com",
+    "m.instagram.com",
+})
+_X_HOSTS = frozenset({
+    "x.com",
+    "www.x.com",
+    "m.x.com",
+    "twitter.com",
+    "www.twitter.com",
+    "m.twitter.com",
+})
+_REDDIT_HOSTS = frozenset({
+    "reddit.com",
+    "www.reddit.com",
+    "m.reddit.com",
+    "old.reddit.com",
+    "www.old.reddit.com",
+    "m.old.reddit.com",
+    "v.redd.it",
+    "www.v.redd.it",
+    "m.v.redd.it",
+})
+_FACEBOOK_HOSTS = frozenset({
+    "facebook.com",
+    "www.facebook.com",
+    "m.facebook.com",
+    "fb.watch",
+    "www.fb.watch",
+    "m.fb.watch",
+})
+
+
+def get_url_platform(url: str):
+    """Returns the canonical platform name for a supported media URL, or None."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return None
+    hostname = (parsed.hostname or "").lower()
+    if hostname in _INSTAGRAM_HOSTS:
+        return "instagram"
+    if hostname in _X_HOSTS:
+        return "x"
+    if hostname in _REDDIT_HOSTS:
+        return "reddit"
+    if hostname in _FACEBOOK_HOSTS:
+        return "facebook"
+    return None
 
 
 def truncate_text(text, max_chars=200, max_lines=3):
@@ -240,17 +291,18 @@ async def on_message(message):
     match = re.search(URL_REGEX, message.content)
     if match:
         url = match.group(0)
+        platform = get_url_platform(url)
 
         async with message.channel.typing():
             try:
                 res = None
-                if "instagram.com" in url:
+                if platform == "instagram":
                     res = await handle_instagram(url, 'temp')
-                elif "x.com" in url or "twitter.com" in url:
+                elif platform == "x":
                     res = await handle_x(url, 'temp')
-                elif "reddit.com" in url or "old.reddit.com" in url or "v.redd.it" in url:
+                elif platform == "reddit":
                     res = await handle_reddit(url, 'temp')
-                elif "facebook.com" in url or "fb.watch" in url:
+                elif platform == "facebook":
                     res = await handle_facebook(url, 'temp')
 
                 if res:
@@ -398,7 +450,7 @@ async def on_message(message):
                             sent_msg = None
 
                             # Custom layout for X/Twitter posts
-                            if "x.com" in url or "twitter.com" in url:
+                            if platform == "x":
                                 raw_desc = res.get('description') or res.get('title') or ""
                                 # Remove trailing t.co short links if they are at the end
                                 cleaned_desc = re.sub(r'\s*https://t\.co/\w+\s*$', '', raw_desc)
@@ -429,7 +481,7 @@ async def on_message(message):
                                     embed.set_footer(text=footer_text)
 
                                 sent_msg = await message.reply(embed=embed, files=discord_files, mention_author=False)
-                            elif "reddit.com" in url or "old.reddit.com" in url or "v.redd.it" in url:
+                            elif platform == "reddit":
                                 raw_desc = res.get('title') or ""
                                 cleaned_desc = truncate_text(raw_desc)
 
@@ -453,7 +505,7 @@ async def on_message(message):
                                     embed.set_footer(text=footer_text)
 
                                 sent_msg = await message.reply(embed=embed, files=discord_files, mention_author=False)
-                            elif "instagram.com" in url:
+                            elif platform == "instagram":
                                 raw_desc = res.get('description') or res.get('title') or ""
                                 cleaned_desc = truncate_text(raw_desc)
 
@@ -485,7 +537,7 @@ async def on_message(message):
                                     embed.set_image(url=f"attachment://{img_name}")
 
                                 sent_msg = await message.reply(embed=embed, files=discord_files, mention_author=False)
-                            elif "facebook.com" in url or "fb.watch" in url:
+                            elif platform == "facebook":
                                 raw_desc = res.get('description') or res.get('title') or ""
                                 cleaned_desc = truncate_text(raw_desc)
 
@@ -857,5 +909,6 @@ async def summary_cmd_error(ctx, error):
         print(f"[SUMMARY CMD] Error: {error}")
 
 
-TOKEN = str(os.environ.get('DISCORD_BOT_TOKEN'))
-bot.run(TOKEN)
+if __name__ == "__main__":
+    TOKEN = str(os.environ.get('DISCORD_BOT_TOKEN'))
+    bot.run(TOKEN)

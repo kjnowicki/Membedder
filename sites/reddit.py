@@ -8,6 +8,22 @@ from urllib.parse import urlparse, urlunparse
 from curl_cffi.requests import AsyncSession as CurlAsyncSession
 from sites.cookies import _get_candidate_cookie_files, load_cookies_dict
 
+_DIRECT_IMAGE_HOSTS = frozenset({"i.redd.it", "i.imgur.com"})
+
+
+def _is_direct_image_url(url: str) -> bool:
+    if not url:
+        return False
+    parsed_url = urlparse(url)
+    if parsed_url.scheme not in ("http", "https"):
+        return False
+    hostname = (parsed_url.hostname or "").lower()
+    path_lower = parsed_url.path.lower()
+    return (
+        path_lower.endswith(('.jpg', '.jpeg', '.png', '.gif', '.webp'))
+        or hostname in _DIRECT_IMAGE_HOSTS
+    )
+
 def load_reddit_cookies():
     candidate_files = _get_candidate_cookie_files('reddit')
     found_any = any(os.path.exists(f) for f in candidate_files)
@@ -238,12 +254,7 @@ async def handle_reddit(url, temp_dir):
 
     # Check if it's a single image
     post_url = post_data.get('url', '')
-    is_image = False
-    if post_url:
-        parsed_url = urlparse(post_url)
-        path_lower = parsed_url.path.lower()
-        if path_lower.endswith(('.jpg', '.jpeg', '.png', '.gif', '.webp')) or 'i.redd.it' in parsed_url.netloc or 'i.imgur.com' in parsed_url.netloc:
-            is_image = True
+    is_image = _is_direct_image_url(post_url)
 
     # 1. Video post download
     if is_video and reddit_video:
